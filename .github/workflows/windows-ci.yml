@@ -293,6 +293,113 @@ jobs:
             exit 1
           }
 
+  playtest-zip:
+    name: Windows x64 playtest ZIP
+    needs: build-and-test
+    runs-on: windows-2022
+    timeout-minutes: 20
+    env:
+      SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
+    steps:
+      - name: Check out playtest source
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+
+      - name: Build portable Release game
+        shell: pwsh
+        run: |
+          $commit = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $commit -cne $env:SOURCE_SHA) { throw 'Playtest source mismatch.' }
+          $build = "$env:RUNNER_TEMP/astral-playtest-build"
+          cmake -S . -B $build -G 'Visual Studio 17 2022' -A x64 -DBUILD_TESTING=OFF -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build $build --config Release --target AstralGame --parallel
+
+      - name: Audit executable, create ZIP and verify extracted files
+        id: package
+        shell: pwsh
+        run: |
+          $exe = "$env:RUNNER_TEMP/astral-playtest-build/Release/AstralGame.exe"
+          @'
+          from pathlib import Path
+          import sys
+          sys.path.insert(0, 'Scripts')
+          from inspect_pe_dependencies import inspect_file
+          from package_engine_project import SYSTEM_DLLS
+
+          report = inspect_file(Path(sys.argv[1]))
+          unexpected = set(name.casefold() for name in report['all_imports']) - SYSTEM_DLLS
+          if report['machine'] != 'AMD64' or not report['all_imports'] or unexpected:
+              raise SystemExit(f"Invalid Windows x64 playtest dependencies: {report['machine']}, {sorted(unexpected)}")
+          print('Windows system imports:', ', '.join(report['all_imports']))
+          '@ | python - $exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $stage = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/AnimeRPG Playtest Stage"
+          Copy-Item -LiteralPath $exe, 'Scripts/Play AnimeRPG.cmd', 'README.md' -Destination $stage.FullName
+          $manifest = Join-Path $stage.FullName 'manifest.json'
+          python Scripts/release_manifest.py create $stage.FullName $manifest --commit $env:SOURCE_SHA
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $zip = "$env:RUNNER_TEMP/AnimeRPG-Windows-x64-$($env:SOURCE_SHA.Substring(0, 12)).zip"
+          Compress-Archive -Path "$($stage.FullName)/*" -DestinationPath $zip
+          $extracted = "$env:RUNNER_TEMP/Extracted AnimeRPG Playtest"
+          Expand-Archive -LiteralPath $zip -DestinationPath $extracted
+          $exeHash = (Get-FileHash -LiteralPath $exe).Hash
+          python Scripts/release_manifest.py verify "$extracted/manifest.json" $extracted --expected-commit $env:SOURCE_SHA --expected-executable-sha256 $exeHash
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+          "extracted=$extracted" >> $env:GITHUB_OUTPUT
+          "sha256=$((Get-FileHash -LiteralPath $zip).Hash)" >> $env:GITHUB_OUTPUT
+
+      - name: Smoke the extracted launcher
+        timeout-minutes: 1
+        shell: pwsh
+        env:
+          EXTRACTED: ${{ steps.package.outputs.extracted }}
+          ASTRAL_BENCHMARK_MODE: '1'
+          ASTRAL_SIMULATION_FIXED_HZ: '60'
+          ASTRAL_BENCHMARK_CLIENT_WIDTH_PX: '640'
+          ASTRAL_BENCHMARK_CLIENT_HEIGHT_PX: '360'
+          ASTRAL_BENCHMARK_WARMUP_FRAMES: '0'
+          ASTRAL_BENCHMARK_MEASURED_FRAMES: '12'
+        run: |
+          $env:ASTRAL_BENCHMARK_CONTROL_JSON = "$env:RUNNER_TEMP/playtest-frames.json"
+          $env:ASTRAL_PROFILING_CAPTURE_STATE_JSON = "$env:RUNNER_TEMP/playtest-capture-state.json"
+          & "$env:EXTRACTED/Play AnimeRPG.cmd"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $receipt = Get-Content -LiteralPath $env:ASTRAL_BENCHMARK_CONTROL_JSON -Raw | ConvertFrom-Json
+          if ($receipt.completed_frames -ne 12 -or $receipt.termination -ne 'exact_frame_limit' -or $receipt.client_area_stable -ne $true) {
+            throw 'The extracted launcher did not complete the bounded frame smoke.'
+          }
+          if (!(Select-String -LiteralPath "$env:EXTRACTED/astral.log" -SimpleMatch -Quiet 'Astral renderer enabled by ASTRAL_RENDER_MODE')) {
+            throw 'The packaged launcher did not select Astral rendering.'
+          }
+          'Extracted launcher completed 12 frames and exited with code 0.'
+
+      - name: Upload tested playtest ZIP
+        id: upload
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.package.outputs.zip }}
+          archive: false
+          if-no-files-found: error
+
+      - name: Record download and source
+        shell: pwsh
+        env:
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+          ZIP_SHA256: ${{ steps.package.outputs.sha256 }}
+        run: |
+          "[Download the Windows x64 playtest ZIP]($env:ARTIFACT_URL)" >> $env:GITHUB_STEP_SUMMARY
+          "- Source commit: $env:SOURCE_SHA" >> $env:GITHUB_STEP_SUMMARY
+          "- ZIP SHA-256: $env:ZIP_SHA256" >> $env:GITHUB_STEP_SUMMARY
+          '- Hosted launch and frame smoke passed. Keyboard play and laptop compatibility remain to be verified.' >> $env:GITHUB_STEP_SUMMARY
+
 # RuntimeSmoke executables are compiled, but hosted CI is not interactive proof.
 # Use one local interactive Windows desktop for their execution. RUN_SERIAL
 # prevents overlap only within a single CTest invocation, not across processes.
