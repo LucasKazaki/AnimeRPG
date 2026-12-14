@@ -324,12 +324,13 @@ jobs:
         run: |
           $exe = "$env:RUNNER_TEMP/astral-playtest-build/Release/AstralGame.exe"
           @'
+          from pathlib import Path
           import sys
           sys.path.insert(0, 'Scripts')
           from inspect_pe_dependencies import inspect_file
           from package_engine_project import SYSTEM_DLLS
 
-          report = inspect_file(sys.argv[1])
+          report = inspect_file(Path(sys.argv[1]))
           unexpected = set(name.casefold() for name in report['all_imports']) - SYSTEM_DLLS
           if report['machine'] != 'AMD64' or not report['all_imports'] or unexpected:
               raise SystemExit(f"Invalid Windows x64 playtest dependencies: {report['machine']}, {sorted(unexpected)}")
